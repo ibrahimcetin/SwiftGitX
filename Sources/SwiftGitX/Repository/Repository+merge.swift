@@ -16,43 +16,31 @@ extension Repository {
 
     /// Fetches from the remote and fast-forwards the current branch if possible.
     ///
-    /// - Parameter remote: The remote to pull from. Defaults to the upstream of the
-    ///   current branch, then "origin".
+    /// - Parameters:
+    ///   - remote: The remote to pull from. Defaults to the upstream of the
+    ///     current branch, then "origin".
+    ///   - callbacks: Credentials and progress callbacks for the fetch.
+    ///
+    /// The commit merged is the current branch's upstream after the fetch
+    /// (see ``incomingCommitOID(remoteName:)``), not the first line of FETCH_HEAD,
+    /// which can belong to another branch.
     ///
     /// - Throws: `SwiftGitXError` with code `.nonFastForward` when a non-fast-forward
     ///   merge would be required (diverged histories). Throws other codes for network
     ///   or reference errors.
-    public func pull(remote: Remote? = nil) async throws(SwiftGitXError) {
+    public func pull(remote: Remote? = nil, callbacks: RemoteCallbacks = .none) async throws(SwiftGitXError) {
         // ── Step 1: fetch ────────────────────────────────────────────────────
-        try await fetch(remote: remote)
+        try await fetch(remote: remote, callbacks: callbacks)
 
-        // ── Step 2: read FETCH_HEAD ──────────────────────────────────────────
-        // git writes the fetched commit OID as the first field (tab-delimited)
-        // of the first line of .git/FETCH_HEAD immediately after a fetch.
-        let workDir = try workingDirectory
-        let fetchHeadURL = workDir
-            .appendingPathComponent(".git")
-            .appendingPathComponent("FETCH_HEAD")
-
-        guard
-            let content   = try? String(contentsOf: fetchHeadURL, encoding: .utf8),
-            let firstLine = content.components(separatedBy: "\n").first,
-            let oidHex    = firstLine.components(separatedBy: "\t").first?
-                                     .trimmingCharacters(in: .whitespaces),
-            !oidHex.isEmpty
-        else {
+        // ── Step 2: find the incoming commit ─────────────────────────────────
+        let remoteName = remote?.name ?? (try? branch.current.remote)?.name
+        guard let incoming = incomingCommitOID(remoteName: remoteName) else {
             throw SwiftGitXError(code: .notFound, category: .fetchHead,
-                                 message: "FETCH_HEAD not found after fetch.")
+                                 message: "Could not find the remote branch to merge after fetch.")
         }
+        var rawOID = incoming.raw
 
-        // ── Step 3: parse OID ────────────────────────────────────────────────
-        var rawOID = git_oid()
-        guard git_oid_fromstr(&rawOID, oidHex) == 0 else {
-            throw SwiftGitXError(code: .invalidSpec, category: .fetchHead,
-                                 message: "Invalid OID in FETCH_HEAD: \(oidHex)")
-        }
-
-        // ── Step 4: create annotated commit for merge analysis ───────────────
+        // ── Step 3: create annotated commit for merge analysis ───────────────
         let annotatedCommit: OpaquePointer = try git(operation: .fetch) {
             var ptr: OpaquePointer?
             let status = git_annotated_commit_lookup(&ptr, pointer, &rawOID)
@@ -60,7 +48,7 @@ extension Repository {
         }
         defer { git_annotated_commit_free(annotatedCommit) }
 
-        // ── Step 5: merge analysis ───────────────────────────────────────────
+        // ── Step 4: merge analysis ───────────────────────────────────────────
         var analysis   = GIT_MERGE_ANALYSIS_NONE
         var preference = GIT_MERGE_PREFERENCE_NONE
 
@@ -75,28 +63,27 @@ extension Repository {
                                  message: "Merge analysis failed.")
         }
 
-        // ── Step 6: act on analysis result ───────────────────────────────────
+        // ── Step 5: act on analysis result ───────────────────────────────────
         if analysis.rawValue & GIT_MERGE_ANALYSIS_UP_TO_DATE.rawValue != 0 {
             // Nothing to do — local branch is already at or ahead of remote.
             return
         }
 
-        guard analysis.rawValue & GIT_MERGE_ANALYSIS_FASTFORWARD.rawValue != 0 else {
+        let isUnborn = analysis.rawValue & GIT_MERGE_ANALYSIS_UNBORN.rawValue != 0
+        guard isUnborn || analysis.rawValue & GIT_MERGE_ANALYSIS_FASTFORWARD.rawValue != 0 else {
             // Diverged histories: a true merge commit would be needed.
             throw SwiftGitXError(
                 code: .nonFastForward, category: .merge,
-                message: "Non-fast-forward merge required. " +
-                         "Commit or stash your local changes, then retry.")
+                message: "Your branch and the remote have diverged; a merge is needed. " +
+                         "Push or reset your local commits, then pull again.")
         }
 
         // ── Fast-forward ─────────────────────────────────────────────────────
 
-        // 6a. Checkout the commit tree using GIT_CHECKOUT_SAFE so that locally
+        // 5a. Checkout the commit tree using GIT_CHECKOUT_SAFE so that locally
         //     modified files that are NOT part of the incoming diff are preserved.
-        let targetOID = git_annotated_commit_id(annotatedCommit)!.pointee
-
         let commitPtr = try ObjectFactory.lookupObjectPointer(
-            oid: targetOID,
+            oid: rawOID,
             type: GIT_OBJECT_COMMIT,
             repositoryPointer: pointer
         )
@@ -110,39 +97,88 @@ extension Repository {
             git_checkout_tree(pointer, commitPtr, &checkoutOpts)
         }
 
-        // 6b. Advance the current branch reference to the new commit.
-        //     (git_checkout_tree only updates the working tree + index, not HEAD.)
-        var headRefPtr: OpaquePointer?
-        guard git_repository_head(&headRefPtr, pointer) == 0, let headRef = headRefPtr else {
-            throw SwiftGitXError(code: .notFound, category: .reference,
-                                 message: "Could not resolve HEAD after checkout.")
-        }
-        defer { git_reference_free(headRef) }
+        // 5b. Advance the current branch (git_checkout_tree only updates the
+        //     working tree + index, not HEAD).
+        try moveCurrentBranch(to: incoming, message: "pull: Fast-forward")
+    }
 
-        var updatedRefPtr: OpaquePointer?
-        var mutableOID = targetOID
-        guard git_reference_set_target(&updatedRefPtr, headRef, &mutableOID,
-                                       "pull: Fast-forward") == 0 else {
-            throw SwiftGitXError(code: .error, category: .reference,
-                                 message: "Could not update branch reference after fast-forward.")
+    // MARK: - Incoming commit
+
+    /// The commit a pull of the current branch merges, after a fetch:
+    /// 1. the configured upstream of the current branch;
+    /// 2. otherwise `refs/remotes/<remoteName or origin>/<branch>`;
+    /// 3. otherwise the FETCH_HEAD entry marked for merge.
+    ///
+    /// Returns `nil` if none of these exist.
+    public func incomingCommitOID(remoteName: String? = nil) -> OID? {
+        guard let branchRef = currentBranchReferenceName() else { return fetchHeadOID() }
+
+        // 1. Configured upstream (only resolvable when the branch exists).
+        var localRef: OpaquePointer?
+        if git_reference_lookup(&localRef, pointer, branchRef) == 0, let localRef {
+            defer { git_reference_free(localRef) }
+            var upstream: OpaquePointer?
+            if git_branch_upstream(&upstream, localRef) == 0, let upstream {
+                defer { git_reference_free(upstream) }
+                var resolved: OpaquePointer?
+                if git_reference_resolve(&resolved, upstream) == 0, let resolved {
+                    defer { git_reference_free(resolved) }
+                    if let target = git_reference_target(resolved) {
+                        return OID(raw: target.pointee)
+                    }
+                }
+            }
         }
-        if let updated = updatedRefPtr { git_reference_free(updated) }
+
+        // 2. Remote-tracking branch with the same name.
+        let shortName = branchRef.hasPrefix("refs/heads/")
+            ? String(branchRef.dropFirst("refs/heads/".count)) : branchRef
+        var oid = git_oid()
+        if git_reference_name_to_id(&oid, pointer, "refs/remotes/\(remoteName ?? "origin")/\(shortName)") == 0 {
+            return OID(raw: oid)
+        }
+
+        // 3. FETCH_HEAD.
+        return fetchHeadOID()
+    }
+
+    /// The full name of the branch HEAD points to (e.g. `refs/heads/main`),
+    /// including an unborn branch. `nil` when HEAD is detached.
+    private func currentBranchReferenceName() -> String? {
+        var head: OpaquePointer?
+        guard git_reference_lookup(&head, pointer, "HEAD") == 0, let head else { return nil }
+        defer { git_reference_free(head) }
+        guard git_reference_type(head) == GIT_REFERENCE_SYMBOLIC,
+              let target = git_reference_symbolic_target(head) else { return nil }
+        return String(cString: target)
+    }
+
+    /// Points the current branch at `oid`, creating it if it is unborn.
+    private func moveCurrentBranch(to oid: OID, message: String) throws(SwiftGitXError) {
+        guard let branchRef = currentBranchReferenceName() else {
+            throw SwiftGitXError(code: .notFound, category: .reference,
+                                 message: "HEAD is detached; switch to a branch before pulling.")
+        }
+        var raw = oid.raw
+        var updated: OpaquePointer?
+        try git(operation: .checkout) {
+            git_reference_create(&updated, pointer, branchRef, &raw, 1, message)
+        }
+        if let updated { git_reference_free(updated) }
     }
 
     // MARK: - Fetch Head OID
 
     /// Returns the OID recorded in `.git/FETCH_HEAD` after a fetch, or `nil` if unavailable.
-    /// Used by conflict resolution to locate the incoming commit without a second network fetch.
+    /// Prefers the entry marked for merge over `not-for-merge` entries.
     public func fetchHeadOID() -> OID? {
         guard let workDir = try? workingDirectory else { return nil }
         let url = workDir.appendingPathComponent(".git/FETCH_HEAD")
-        guard
-            let content   = try? String(contentsOf: url, encoding: .utf8),
-            let firstLine = content.components(separatedBy: "\n").first,
-            let oidHex    = firstLine.components(separatedBy: "\t").first?
-                                     .trimmingCharacters(in: .whitespaces),
-            oidHex.count == 40
-        else { return nil }
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let lines = content.split(separator: "\n")
+        let line = lines.first { !$0.contains("\tnot-for-merge\t") } ?? lines.first
+        guard let oidHex = line?.split(separator: "\t").first.map(String.init),
+              oidHex.count == 40 else { return nil }
         return try? OID(hex: oidHex)
     }
 
@@ -169,22 +205,7 @@ extension Repository {
             git_checkout_tree(pointer, commitPtr, &checkoutOpts)
         }
 
-        var headRefPtr: OpaquePointer?
-        guard git_repository_head(&headRefPtr, pointer) == 0,
-              let headRef = headRefPtr else {
-            throw SwiftGitXError(code: .notFound, category: .reference,
-                                 message: "Could not resolve HEAD after force checkout.")
-        }
-        defer { git_reference_free(headRef) }
-
-        var updatedRefPtr: OpaquePointer?
-        var mutableOID = targetOID.raw
-        guard git_reference_set_target(&updatedRefPtr, headRef, &mutableOID,
-                                       "pull: Fast-forward (conflict resolved)") == 0 else {
-            throw SwiftGitXError(code: .error, category: .reference,
-                                 message: "Could not update branch reference after fast-forward.")
-        }
-        if let updated = updatedRefPtr { git_reference_free(updated) }
+        try moveCurrentBranch(to: targetOID, message: "pull: Fast-forward (conflict resolved)")
     }
 
     // MARK: - Ahead / Behind

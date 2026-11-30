@@ -2,7 +2,7 @@ import libgit2
 
 public typealias TransferProgressHandler = (TransferProgress) -> Void
 
-public struct TransferProgress {
+public struct TransferProgress: Sendable {
     /// The number of objects that the pack will contain.
     public let totalObjects: Int
 

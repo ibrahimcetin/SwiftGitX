@@ -70,6 +70,18 @@ public struct RemoteCollection: Sequence {
         return try Remote(pointer: remotePointer)
     }
 
+    /// Change the URL of a remote, keeping its refspecs, tracking branches and
+    /// the upstream configuration of local branches.
+    ///
+    /// - Parameters:
+    ///   - url: The new URL.
+    ///   - remote: The remote to update.
+    public func setURL(_ url: URL, for remote: Remote) throws(SwiftGitXError) {
+        try git(operation: .remoteSetURL) {
+            git_remote_set_url(repositoryPointer, remote.name, url.absoluteString)
+        }
+    }
+
     /// Remove a remote from the repository.
     ///
     /// - Parameter remote: The remote to remove.
@@ -120,4 +132,5 @@ extension SwiftGitXError.Operation {
     public static let remoteList = Self(rawValue: "remoteList")
     public static let remoteAdd = Self(rawValue: "remoteAdd")
     public static let remoteRemove = Self(rawValue: "remoteRemove")
+    public static let remoteSetURL = Self(rawValue: "remoteSetURL")
 }

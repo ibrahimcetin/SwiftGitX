@@ -14,13 +14,18 @@ extension Repository {
     ///   - remote: The remote to push the changes to.
     ///   - createsRefspec: If `true`, automatically creates a push refspec when none exists.
     ///     If `false`, throws an error when no matching refspec is found. Defaults to `true`.
+    ///   - callbacks: Credentials and progress callbacks.
     ///
     /// This method uses the configured refspecs to push the changes to the remote.
     ///
     /// If the remote is not specified, the upstream of the current branch is used
     /// and if the upstream branch is not found, the `origin` remote is used.
     // TODO: Implement options of these methods
-    public nonisolated func push(remote: Remote? = nil, createsRefspec: Bool = true) async throws(SwiftGitXError) {
+    public nonisolated func push(
+        remote: Remote? = nil,
+        createsRefspec: Bool = true,
+        callbacks: RemoteCallbacks = .none
+    ) async throws(SwiftGitXError) {
         // Get the current branch or throw an error if HEAD is detached
         let currentBranch = try branch.current
 
@@ -46,10 +51,20 @@ extension Repository {
         let remotePointer = try ReferenceFactory.lookupRemotePointer(name: remote.name, repositoryPointer: pointer)
         defer { git_remote_free(remotePointer) }
 
+        var options = git_push_options()
+        git_push_options_init(&options, UInt32(GIT_PUSH_OPTIONS_VERSION))
+        let box = RemoteCallbacksPayload(callbacks)
+        let payload = box.install(into: &options.callbacks)
+        defer { payload.release() }
+
         // Perform the push operation using configured refspecs
         try git(operation: .push) {
-            git_remote_push(remotePointer, nil, nil)
+            git_remote_push(remotePointer, nil, &options)
         }
+
+        // Rejected reference updates (e.g. non-fast-forward) are reported through
+        // a callback, not the return code.
+        try box.throwIfPushRejected()
     }
 
     // MARK: - Private Helpers
